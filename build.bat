@@ -13,6 +13,9 @@ rem    - XEXTOOL : xorloser XexTool.exe (default: vendored tools\XexTool.exe).
 rem  Usage:  build.bat          debug build: unoptimized, with a .pdb
 rem          build.bat release  optimized, no symbols
 rem  Set DVDP_TRACE=1 first to trace every drive command (either configuration).
+rem  Both builds copy the final XEX to the default XDK console.
+rem  Set DVDP_DEST to a console directory (default devkit:\PairDvd).
+rem  Set DVDP_DEPLOY=0 for a local build without a console.
 rem ==========================================================================
 setlocal enableextensions
 pushd "%~dp0"
@@ -78,7 +81,19 @@ echo [4/4] Removing restrictions (devkit, unencrypted, uncompressed)...
 
 echo.
 echo BUILD OK -^> %OUTDIR%\%NAME%.xex
+if "%DVDP_DEPLOY%"=="0" goto :done
+if not defined DVDP_DEST set "DVDP_DEST=devkit:\PairDvd"
+echo Copying %NAME%.xex to "%DVDP_DEST%" on the default console...
+"%XEDK%\bin\win32\xbcp.exe" /y /t "%OUTDIR%\%NAME%.xex" "%DVDP_DEST%" || goto :copy_failed
+echo COPY OK
+
+:done
 popd & endlocal & exit /b 0
+
+:copy_failed
+echo COPY FAILED - check XbCp, the default console and "%DVDP_DEST%".
+echo Local build available at "%OUTDIR%\%NAME%.xex".
+popd & endlocal & exit /b 2
 
 :fail
 echo.
