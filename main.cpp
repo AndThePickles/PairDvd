@@ -278,8 +278,9 @@ static void HitachiProgress(HITACHI_STEP step)
 // Progress messages, then the opening rule and the drive report. Returns nonzero to offer pairing.
 // - Covered GDR3120L: firmware check first (0079 only with the 79 Unlock CD; the check ejects it).
 // - *outDiscIn: a disc is (still) in.
-static int ShowDrive(int* outDiscIn)
+static int ShowDrive(int* outDiscIn, int* backup)
 {
+    *backup = 0;
     *outDiscIn = 0;
     DVD_DRIVE_INFO di;
     Odd_ClearLastError();
@@ -338,6 +339,7 @@ static int ShowDrive(int* outDiscIn)
     int canPair = !discIn;
     if (runCheck) {
         canPair = PrintFirmwareCheck(&c, &err) && !discIn;
+        *backup = canPair && c.Result == HITACHI_FW_STOCK && !strcmp(di.Revision, "0046");
     } else if (needsDisc && discSt < 0) {
         dprintf("Firmware: not checked (couldn't read the disc)\n");
         PrintSavedDriveError(&err);
@@ -499,6 +501,72 @@ static int ShowConsoleKey()
     return 1;
 }
 
+// GAME: is the launch directory. Never truncate a previous backup.
+static const char* SaveBackup(const char* path, const unsigned char* image)
+{
+    HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS)
+            return "file exists; move the previous backup first";
+        dprintf("CreateFile error %u\n", (unsigned)err);
+        return "use a writable launch directory";
+    }
+    DWORD count = 0;
+    int ok = WriteFile(f, image, HITACHI_IMAGE_SIZE, &count, NULL) &&
+             count == HITACHI_IMAGE_SIZE && FlushFileBuffers(f);
+    if (!CloseHandle(f)) ok = 0;
+    if (ok) {
+        f = CreateFileA(path, GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        ok = f != INVALID_HANDLE_VALUE;
+        if (ok) {
+            static unsigned char block[4096];
+            ok = GetFileSize(f, NULL) == HITACHI_IMAGE_SIZE;
+            for (DWORD pos = 0; ok && pos < HITACHI_IMAGE_SIZE; pos += sizeof(block))
+                ok = ReadFile(f, block, sizeof(block), &count, NULL) &&
+                     count == sizeof(block) && !memcmp(block, image + pos, sizeof(block));
+            memset(block, 0, sizeof(block));
+            if (!CloseHandle(f)) ok = 0;
+        }
+    }
+    if (!ok) {
+        if (!DeleteFileA(path)) return "unverified file left on disk; do not use it";
+        return "file write or readback failed; file removed";
+    }
+    return NULL;
+}
+
+static void Backup0046()
+{
+    static unsigned char image[HITACHI_IMAGE_SIZE];
+    const char* path = "game:\\Hitachi0046.bin";
+    unsigned char digest[20];
+    ClearConsole();
+    dprintf("GDR3120L 0046 - private firmware backup\n");
+    dprintf("Reading 256 KiB twice, please wait...\n");
+    const char* error = Odd_Backup0046(image, digest);
+    if (!error) {
+        dprintf("Both reads match. Saving %s\n", path);
+        error = SaveBackup(path, image);
+    }
+    memset(image, 0, sizeof(image));
+    if (error)
+        dprintf("Backup FAILED: %s\n", error);
+    else {
+        char text[41];
+        for (int i = 0; i < 20; ++i) {
+            const char* hex = "0123456789ABCDEF";
+            text[2*i] = hex[digest[i] >> 4];
+            text[2*i+1] = hex[digest[i] & 15];
+        }
+        text[40] = 0;
+        dprintf("Verified 262144 bytes. Keep this file private.\n");
+        dprintf("SHA-1: %s\n", text);
+    }
+    dprintf("BACK = Exit to dashboard\n");
+    WaitAllReleased();
+}
+
 VOID __cdecl main()
 {
     MakeConsole("embed:\\font", CONSOLE_COLOR_BLACK, CONSOLE_COLOR_GOLD);
@@ -506,12 +574,15 @@ VOID __cdecl main()
     dprintf("Xbox 360 DVD Drive Pairing Tool\n");
     CheckKernel();
     int discBlocked;
-    int canPair = ShowDrive(&discBlocked);
+    int canBackup;
+    int canPair = ShowDrive(&discBlocked, &canBackup);
     int haveKey = ShowConsoleKey();            // shown even when pairing is off
     canPair = canPair && haveKey;
     PrintRule();
     if (discBlocked)
         PrintEjectDisc();
+    if (canBackup)
+        dprintf("Y = Back up firmware to game:\\Hitachi0046.bin (private)\n");
     if (canPair)
         dprintf("A = Pair drive to this console (KeyVault key -> drive)\n");
     dprintf("BACK = Exit to dashboard\n");
@@ -519,7 +590,12 @@ VOID __cdecl main()
     // X = read the drive key (page 0x25): unlisted, most drives reject it; kept for testing.
     for (;;) {
         WORD b = PollButtons();
-        if (canPair && (b & XINPUT_GAMEPAD_A))            PairWithRetry();
+        if (canBackup && (b & XINPUT_GAMEPAD_Y)) {
+            canBackup = canPair = 0;
+            discBlocked = 1; // also disable the unlisted X action
+            Backup0046();
+        }
+        else if (canPair && (b & XINPUT_GAMEPAD_A)) PairWithRetry();
         else if (!discBlocked && (b & XINPUT_GAMEPAD_X))  DoReadKey();
         else if (b & XINPUT_GAMEPAD_BACK) {
             // nothing written yet: no reboot needed

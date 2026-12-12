@@ -556,7 +556,7 @@ DVDP_STATUS Odd_DetectDrive(DVD_DRIVE_INFO* outInfo)
 //==============================================================================
 
 #define HIT_CHUNK        0x400
-#define HIT_READ_LO      0x5000     // 0x0000-0x4FFF (boot, key sector) never read
+#define HIT_READ_LO      0x5000     // start of the normal startup check
 #define HIT_READ_HI      0x3E800
 #define HIT_CK_LO        0x6000     // checksummed range (sum 0 on stock)
 #define HIT_CK_WORD      0x3E7FC    // 0 = check disabled (modified firmware)
@@ -617,7 +617,7 @@ static int  s_hitVerified;      // PairAllowed
 static char s_hitRevision[5];
 
 // Chunks are read straight into this.
-static __declspec(align(128)) unsigned char s_hitFlash[0x40000];
+static __declspec(align(128)) unsigned char s_hitFlash[HITACHI_IMAGE_SIZE];
 
 static const HIT_GROUP* HitFindGroup(const DVD_DRIVE_INFO* di)
 {
@@ -1088,22 +1088,25 @@ static int HitAllFill(const unsigned char* p, unsigned long length)
     return 1;
 }
 
-// Read 0x5000-0x3E7FF, one upload + run per 1 KB chunk. [JungleFlasher method_396]
+// Read the startup range or the complete image, one upload + run per 1 KB chunk. [JungleFlasher method_396]
 // - First upload: whole routine; then only its first 20 bytes (the parameters), as JungleFlasher.
 // - Stops at the first rejected upload or run (JungleFlasher doesn't).
 // - s_hitChunksRead > 0 on 0079 proves the unlock flag.
 // - The unlock log keeps the first chunk's two commands.
 static int s_hitChunksRead;
 
-static DVDP_STATUS HitReadFlash(void* h, const HIT_GROUP* g, const char** failedStep)
+static DVDP_STATUS HitReadFlash(void* h, const HIT_GROUP* g, const char** failedStep,
+                                int full, int verify)
 {
     static __declspec(align(4)) unsigned char code[384];
     memcpy(code, g->Read, sizeof(code));
     PutLE32(code + 2, HIT_CHUNK);
 
-    const int total = (HIT_READ_HI - HIT_READ_LO) / HIT_CHUNK;
+    static __declspec(align(128)) unsigned char scratch[HIT_CHUNK];
+    const unsigned long start = full ? 0 : HIT_READ_LO;
+    const int total = ((full ? HITACHI_IMAGE_SIZE : HIT_READ_HI) - start) / HIT_CHUNK;
     unsigned long sendLength = sizeof(code);
-    unsigned long offset = HIT_READ_LO;
+    unsigned long offset = start;
     DVDP_STATUS st = 0;
     int logged = s_logOn;
     s_hitChunksRead = 0;
@@ -1111,21 +1114,29 @@ static DVDP_STATUS HitReadFlash(void* h, const HIT_GROUP* g, const char** failed
     for (int n = 0; n < total; ++n) {
         if (n == 1)
             s_logOn = 0;
-        offset = HIT_READ_LO + (unsigned long)n * HIT_CHUNK;
+        offset = start + (unsigned long)n * HIT_CHUNK;
         PutLE32(code + 11, HIT_FLASH_WINDOW + offset);
         st = HitUpload(h, code, sendLength);
         if (!DVDP_SUCCESS(st)) { *failedStep = "upload read routine (E7 3B 06)"; break; }
-        memset(s_hitFlash + offset, 0x30, HIT_CHUNK);   // JungleFlasher's fill
-        st = HitExecute(h, s_hitFlash + offset, HIT_CHUNK);
+        unsigned char* dest = verify ? scratch : s_hitFlash + offset;
+        // Different fills expose short transfers even if both passes stop at the same byte.
+        memset(dest, verify ? 0xCF : 0x30, HIT_CHUNK);
+        st = HitExecute(h, dest, HIT_CHUNK);
         if (!DVDP_SUCCESS(st)) { *failedStep = "run read routine (E7 3B 07)"; break; }
-        if (HitAllFill(s_hitFlash + offset, HIT_CHUNK)) {
+        if (!verify && HitAllFill(dest, HIT_CHUNK)) {
             st = (DVDP_STATUS)0xC0000185L;                // STATUS_IO_DEVICE_ERROR
             *failedStep = "read routine returned no data";
+            break;
+        }
+        if (verify && memcmp(dest, s_hitFlash + offset, HIT_CHUNK)) {
+            st = (DVDP_STATUS)0xC000003EL;
+            *failedStep = "second flash read did not match";
             break;
         }
         ++s_hitChunksRead;
         sendLength = 20;
     }
+    if (verify) memset(scratch, 0, sizeof(scratch));
     s_quietTrace = 0;
     s_logOn = logged;
     if (!DVDP_SUCCESS(st))
@@ -1171,7 +1182,7 @@ static void HitClassify(const DVD_DRIVE_INFO* di, HITACHI_FW_CHECK* out)
         out->Result = HITACHI_FW_STOCK;
 }
 
-DVDP_STATUS Odd_CheckHitachiFirmware(const DVD_DRIVE_INFO* di, HITACHI_FW_CHECK* out)
+static DVDP_STATUS HitCheck(const DVD_DRIVE_INFO* di, HITACHI_FW_CHECK* out, int full)
 {
     memset(out, 0, sizeof(*out));
     s_logCount = 0;
@@ -1248,7 +1259,9 @@ DVDP_STATUS Odd_CheckHitachiFirmware(const DVD_DRIVE_INFO* di, HITACHI_FW_CHECK*
     }
     if (!failed) {
         execMaybeOn = 1;                                  // each 3B 06 turns it on
-        st = HitReadFlash(h, g, &failed);
+        st = HitReadFlash(h, g, &failed, full, 0);
+        if (full && !failed)
+            st = HitReadFlash(h, g, &failed, 1, 1);
         if (needsDisc && s_hitChunksRead > 0) {
             out->UnlockBit = 1;
             uploadsTaken = 1;
@@ -1308,6 +1321,41 @@ DVDP_STATUS Odd_CheckHitachiFirmware(const DVD_DRIVE_INFO* di, HITACHI_FW_CHECK*
         out->PairAllowed = !hung;
     s_hitVerified = out->PairAllowed;
     return failed ? st : 0;
+}
+
+DVDP_STATUS Odd_CheckHitachiFirmware(const DVD_DRIVE_INFO* di, HITACHI_FW_CHECK* out)
+{
+    return HitCheck(di, out, 0);
+}
+
+const char* Odd_Backup0046(unsigned char image[HITACHI_IMAGE_SIZE], unsigned char sha1[20])
+{
+    memset(image, 0, HITACHI_IMAGE_SIZE);
+    memset(sha1, 0, 20);
+    if (!s_hitVerified || strcmp(s_hitRevision, "0046"))
+        return "stock 0046 check required";
+    DVD_DRIVE_INFO di;
+    if (!DVDP_SUCCESS(Odd_DetectDrive(&di)) || !HitFindGroup(&di) ||
+        strcmp(di.Revision, "0046"))
+        return "expected a GDR3120L rev 0046";
+    int present;
+    if (!DVDP_SUCCESS(Odd_CheckDisc(&present)) || present)
+        return "cannot confirm empty drive";
+
+    HITACHI_FW_CHECK check;
+    DVDP_STATUS st = HitCheck(&di, &check, 1);
+    s_hitVerified = 0; // backup session ends at the dashboard
+    const char* error = 0;
+    if (!DVDP_SUCCESS(st))
+        error = check.FailedStep ? check.FailedStep : "flash read failed";
+    else if (!check.PairAllowed || check.Result != HITACHI_FW_STOCK)
+        error = "stock, checksum or drive cleanup check failed";
+    else {
+        memcpy(image, s_hitFlash, HITACHI_IMAGE_SIZE);
+        XeCryptSha(image, HITACHI_IMAGE_SIZE, 0, 0, 0, 0, sha1, 20);
+    }
+    memset(s_hitFlash, 0, sizeof(s_hitFlash));
+    return error;
 }
 
 // Covered revisions: only after a check that set PairAllowed (any method).

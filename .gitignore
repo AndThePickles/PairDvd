@@ -40,3 +40,6 @@
 
 # Keep the vendored XexTool despite *.exe above
 !tools/XexTool.exe
+
+# Private drive backups
+Hitachi0046*.bin

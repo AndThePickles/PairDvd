@@ -36,7 +36,28 @@ first ("Reading the drive's firmware, please wait...").
 `DVD key:` is the console's KeyVault DVD key, the one pairing writes to the drive. If it can't be
 read, the line says `NOT READABLE` with the error, and pairing isn't offered.
 
+## Private firmware backup for stock GDR3120L 0046
+
+Launch the XEX from a writable folder on HDD or USB with the drive empty.
+After the stock check passes, press **Y** on the main screen. **A starts pairing.**
+The backup action makes no flash writes. It reads the entire 256 KiB twice,
+compares both passes, repeats the stock and checksum checks, then creates
+`game:\Hitachi0046.bin` beside the XEX. Existing files are never overwritten.
+After either result, BACK exits. Relaunch for another attempt.
+
+Only trust a file after the screen reports `Verified 262144 bytes`. A power loss
+could leave a partial file. The image contains private drive data including the
+DVD key. Keep it offline and out of source control. This is a plaintext drive
+readout, not a raw encrypted chip image. No restore operation is provided.
+
+After copying the file to Windows, compare the displayed full-image SHA-1 with
+`Get-FileHash .\Hitachi0046.bin -Algorithm SHA1`. This transfer check is separate
+from the stock code fingerprint. The synthetic Linux test runs with
+`bash tools/fakedrive/backup.sh` without any real firmware files.
+
 ## Controls
+
+- **Y** on the main screen backs up a verified stock 0046 drive (see above).
 
 - **A** — pair drive to this console (writes the console's current KeyVault DVD key into the
   drive; KeyVault untouched). On a DG-16D4S, DG-16D5S, DL10N or unrecognized firmware it asks

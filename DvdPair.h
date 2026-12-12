@@ -107,6 +107,11 @@ int Dvd_IsTrayOpen(void);
 // a failed command is the last drive error.
 int Dvd_CloseTray(void);
 
+// Only after a successful stock 0046 check. Caller owns and clears the private image.
+// Returns a static error string on failure, NULL on two matching complete reads.
+#define HITACHI_IMAGE_SIZE 0x40000
+const char* Odd_Backup0046(unsigned char image[HITACHI_IMAGE_SIZE], unsigned char sha1[20]);
+
 // --- Hitachi GDR3120L firmware check ------------------------------------------
 // - 0032-0059: the key write erases flash 0x4000-0x5FFF, where stealth CFW keeps code (brick).
 //   Only verified stock firmware may pair.

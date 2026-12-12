@@ -71,7 +71,8 @@ struct Knobs {
 static const int kSlots = 87, kSector = 2352;
 
 struct Drive {
-    int Rev = 79;                    // 78, 79 or 59
+    int FlashReads = 0, CorruptRead = -1, FailRead = -1;
+    int Rev = 79;                    // 46, 59, 78 or 79
     Knobs K;
     std::vector<unsigned char> Flash; // 0x40000 plaintext image
     std::vector<unsigned char> Cd;    // 79 Unlock CD (300 sectors), empty = some other audio CD
@@ -123,6 +124,7 @@ static void AdvancePlay()
 static bool Slot0IsReadRoutine()
 {
     return memcmp(&D.Ring[20], kHitRead79 + 20, 382 - 20) == 0 ||
+           memcmp(&D.Ring[20], kHitRead47 + 20, 382 - 20) == 0 ||
            memcmp(&D.Ring[20], kHitRead59 + 20, 382 - 20) == 0;
 }
 
@@ -172,16 +174,16 @@ static Result Commit()
 static Result ModeSelect(const unsigned char* c, const unsigned char* data, unsigned dataLen)
 {
     unsigned len = (c[7] << 8) | c[8];
-    if (D.Rev == 59 && D.Exec) {
+    if ((D.Rev == 59 || D.Rev == 46) && D.Exec) {
         // 0032-0059: the upload handler.
         if (c[3] == 'H' && c[4] == 'L') {
-            if (memcmp(&D.Ring[0], kHitUnlock59, 12) == 0) D.Flag = true;
+            if (memcmp(&D.Ring[0], D.Rev == 46 ? kHitUnlock47 : kHitUnlock59, 12) == 0) D.Flag = true;
             return Err(0x0B);
         }
         D.Exec = false;
         return Err(0x0B);
     }
-    if (D.Rev == 59 && c[1] == 0x10 && len == 8) {      // JungleFlasher's enable execute
+    if ((D.Rev == 59 || D.Rev == 46) && c[1] == 0x10 && len == 8) {      // JungleFlasher's enable execute
         D.Exec = true;
         return Result();
     }
@@ -197,7 +199,7 @@ static Result ModeSelect(const unsigned char* c, const unsigned char* data, unsi
     if (page == 0x3B) {                                  // key_write_handler
         if (cdb8 < 8) return Err(0x0B);
         if (cdb8 == 8) return Result();
-        if (D.Rev == 59 && D.Exec) return Err(0x0B);
+        if ((D.Rev == 59 || D.Rev == 46) && D.Exec) return Err(0x0B);
         memcpy(D.Key, data + 10, 16);
         ++D.KeyWrites;
         return Result();
@@ -308,23 +310,23 @@ static Result Execute(const unsigned char* c, unsigned char* data, unsigned data
             return Result();
         case 0x01:
             ++D.E7ReadsSent;
-            if (D.Rev != 59) return Err(0x11);
+            if (D.Rev != 59 && D.Rev != 46) return Err(0x11);
             {
                 unsigned a = BE32(c + 6), n = (c[10] << 8) | c[11];
-                D.Ram[0x5A2 - 0x590] = D.Exec ? 0x08 : 0;
-                D.Ram[0x5A9 - 0x590] = D.Flag ? 0x10 : 0;
+                D.Ram[(D.Rev == 46 ? 0x59E : 0x5A2) - 0x590] = D.Exec ? 0x08 : 0;
+                D.Ram[(D.Rev == 46 ? 0x5A5 : 0x5A9) - 0x590] = D.Flag ? 0x10 : 0;
                 for (unsigned i = 0; i < n && i < dataLen; ++i)
                     data[i] = (a + i >= 0x590 && a + i < 0x5D0) ? D.Ram[a + i - 0x590] : 0;
                 Result r; r.DataIn = n; return r;
             }
         case 0xCC:
-            if (D.Rev != 59) return Err(0x11);
+            if (D.Rev != 59 && D.Rev != 46) return Err(0x11);
             { unsigned a = BE32(c + 8); if (a >= 0x80000000u && a < 0x80000000u + 64) D.Ring[a - 0x80000000u] = c[5]; }
             return Result();
         case 0x3B: {
             unsigned len = BE32(c + 8);
             if (c[5] == 0x06) {
-                if ((D.Rev == 79 || D.Rev == 59) && !D.Flag) {
+                if ((D.Rev == 79 || (D.Rev == 59 || D.Rev == 46)) && !D.Flag) {
                     if (D.K.NoData == UNTAKEN_TIMEOUT) return Timeout();
                     Result r; if (D.K.NoData == UNTAKEN_OVERRUN) r.Status = (int)0xC000003C;
                     return r;
@@ -343,7 +345,9 @@ static Result Execute(const unsigned char* c, unsigned char* data, unsigned data
                 if (!D.Exec) return Err(0x0A);
                 if (Slot0IsReadRoutine()) {
                     unsigned n = LE32(&D.Ring[2]), a = LE32(&D.Ring[11]) - 0x91000000u;
+                    if (++D.FlashReads == D.FailRead || a + n > D.Flash.size()) return Err(0x11);
                     for (unsigned i = 0; i < n && i < dataLen; ++i) data[i] = D.Flash[a + i];
+                    if (D.FlashReads == D.CorruptRead) data[0] ^= 1;
                     Result r; r.DataIn = n; return r;
                 }
                 bool ends = Slot0RunsUnlock() || D.K.MidRoutine;
